@@ -39736,7 +39736,17 @@
         "value": 826,
         "length": 2
       },
-      "activityDayDistance": 0
+      "activityDayDistance": 0,
+      "activityChangeInfo": [
+        {
+          "rawData": "AAA=",
+          "slot": "DRIVER_SLOT",
+          "crew": false,
+          "inserted": true,
+          "activity": "BREAK_REST",
+          "timeOfChangeMinutes": 0
+        }
+      ]
     },
     {
       "valid": true,

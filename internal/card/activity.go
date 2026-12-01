@@ -126,11 +126,16 @@ func (opts UnmarshalOptions) parseActivityRecordsWithIterator(buffer []byte, sta
 // parseSingleActivityDailyRecord parses a single daily record byte slice.
 func (opts UnmarshalOptions) parseSingleActivityDailyRecord(data []byte) (*cardv1.DriverActivityData_DailyRecord, error) {
 	const (
-		lenMinDailyRecord = 12 // Minimum size: 4 bytes header + 4 bytes date + 2 bytes counter + 2 bytes distance
+		lenDailyRecordHeader = 12 // 4 bytes header + 4 bytes date + 2 bytes counter + 2 bytes distance
+		lenActivityChange    = 2
+		minutesPerDay        = 24 * 60
 	)
 
-	if len(data) < lenMinDailyRecord {
-		return nil, fmt.Errorf("insufficient data for daily record, got %d bytes", len(data))
+	if len(data) < lenDailyRecordHeader+lenActivityChange ||
+		len(data) > lenDailyRecordHeader+minutesPerDay*lenActivityChange ||
+		(len(data)-lenDailyRecordHeader)%lenActivityChange != 0 ||
+		int(binary.BigEndian.Uint16(data[2:4])) != len(data) {
+		return nil, fmt.Errorf("invalid daily activity record length: %d bytes", len(data))
 	}
 
 	record := &cardv1.DriverActivityData_DailyRecord{}
@@ -145,20 +150,17 @@ func (opts UnmarshalOptions) parseSingleActivityDailyRecord(data []byte) (*cardv
 	offset := 4
 
 	// Read activity record date (4 bytes TimeReal)
-	if offset+4 > len(data) {
-		return nil, fmt.Errorf("insufficient data for activity record date")
-	}
 	date, err := opts.UnmarshalTimeReal(data[offset : offset+4])
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse activity record date: %w", err)
+	}
+	if date == nil || date.GetSeconds()%(minutesPerDay*60) != 0 {
+		return nil, fmt.Errorf("invalid daily activity record date")
 	}
 	record.SetActivityRecordDate(date)
 	offset += 4
 
 	// Read activity daily presence counter (2 bytes BCD)
-	if offset+2 > len(data) {
-		return nil, fmt.Errorf("insufficient data for presence counter")
-	}
 	bcdCounter, err := opts.UnmarshalBcdString(data[offset : offset+2])
 	if err != nil {
 		return nil, fmt.Errorf("failed to create BCD string for presence counter: %w", err)
@@ -167,9 +169,6 @@ func (opts UnmarshalOptions) parseSingleActivityDailyRecord(data []byte) (*cardv
 	offset += 2
 
 	// Read activity day distance (2 bytes)
-	if offset+2 > len(data) {
-		return nil, fmt.Errorf("insufficient data for day distance")
-	}
 	dayDistance := binary.BigEndian.Uint16(data[offset : offset+2])
 	record.SetActivityDayDistance(int32(dayDistance))
 	offset += 2
@@ -177,20 +176,24 @@ func (opts UnmarshalOptions) parseSingleActivityDailyRecord(data []byte) (*cardv
 	// Parse activity change info - loop through remainder in 2-byte chunks
 	var activityChanges []*ddv1.ActivityChangeInfo
 
-	for offset+2 <= len(data) {
-		// Check for invalid entries before parsing (all zeros or all ones)
-		changeData := binary.BigEndian.Uint16(data[offset : offset+2])
-		if changeData == 0 || changeData == 0xFFFF {
-			offset += 2
+	for ; offset < len(data); offset += lenActivityChange {
+		word := data[offset : offset+lenActivityChange]
+		changeData := binary.BigEndian.Uint16(word)
+		// The first word can encode the required midnight status as 0x0000.
+		// Later zero words cannot introduce another change at minute zero.
+		if changeData == 0xFFFF || (changeData == 0 && offset != lenDailyRecordHeader) {
 			continue
 		}
 
 		// Parse ActivityChangeInfo using centralized helper
-		activityChange, err := opts.UnmarshalActivityChangeInfo(data[offset : offset+2])
+		activityChange, err := opts.UnmarshalActivityChangeInfo(word)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse activity change info at offset %d: %w", offset, err)
 		}
-		offset += 2
+		if changeData == 0 {
+			// Retain the original evidence for the parser's semantic CARD path.
+			activityChange.SetRawData(word)
+		}
 
 		activityChanges = append(activityChanges, activityChange)
 	}
@@ -265,6 +268,8 @@ type cyclicRecordIterator struct {
 	currentPos  int
 	oldestPos   int
 	recordCount int
+	bytesRead   int
+	nextLength  int
 	err         error
 	seen        map[int]struct{}
 
@@ -291,7 +296,10 @@ func NewCyclicRecordIterator(buffer []byte, startPos int, oldestPos int) *cyclic
 // The iterator traverses backwards from newest to oldest record.
 func (it *cyclicRecordIterator) Next() bool {
 	// Safety backstop: gen2 buffer is 55140 bytes; minimum 12-byte records = ~4595 max.
-	const maxRecords = 5000
+	const (
+		maxRecords    = 5000
+		lenRingHeader = 4 // two bytes each for previous and current record length
+	)
 	if it.err != nil {
 		return false
 	}
@@ -299,38 +307,42 @@ func (it *cyclicRecordIterator) Next() bool {
 		it.err = fmt.Errorf("exceeded maximum record count (%d), possible infinite loop", maxRecords)
 		return false
 	}
-	if len(it.buffer) == 0 {
-		return false // No data to parse
-	}
-	// Validate current position for reading header
-	if it.currentPos < 0 || it.currentPos+4 > len(it.buffer) {
-		return false // Invalid position for header
+	remaining := len(it.buffer) - it.bytesRead
+	if remaining < lenRingHeader ||
+		it.currentPos < 0 || it.currentPos >= len(it.buffer) ||
+		it.oldestPos < 0 || it.oldestPos >= len(it.buffer) {
+		return false
 	}
 	// Cycle detection: if we've already visited this position, stop.
 	if _, ok := it.seen[it.currentPos]; ok {
 		return false
 	}
 	it.seen[it.currentPos] = struct{}{}
-	// Read record header (4 bytes: prevRecordLength + currentRecordLength)
-	prevRecordLength := int(binary.BigEndian.Uint16(it.buffer[it.currentPos : it.currentPos+2]))
-	currentRecordLength := int(binary.BigEndian.Uint16(it.buffer[it.currentPos+2 : it.currentPos+4]))
+	var header [lenRingHeader]byte
+	it.copyCurrentBytes(header[:])
+	prevRecordLength := int(binary.BigEndian.Uint16(header[:2]))
+	currentRecordLength := int(binary.BigEndian.Uint16(header[2:]))
 	if currentRecordLength == 0 {
 		return false // Zero-length record signifies end of chain
 	}
 	// Validate record length
-	if currentRecordLength < 4 {
+	if currentRecordLength < lenRingHeader {
 		it.err = fmt.Errorf("invalid record length %d at position %d", currentRecordLength, it.currentPos)
+		return false
+	}
+	// A declared record may wrap once. It must fit in the remaining buffer
+	// and agree with the backward link that located it.
+	if currentRecordLength > remaining ||
+		(it.nextLength != 0 && currentRecordLength != it.nextLength) {
 		return false
 	}
 	// Store current record information
 	it.recordStart = it.currentPos
 	it.recordLength = currentRecordLength
-	// Extract record bytes, handling buffer wrap-around
 	it.recordBytes = make([]byte, currentRecordLength)
-	for i := 0; i < currentRecordLength; i++ {
-		it.recordBytes[i] = it.buffer[(it.currentPos+i)%len(it.buffer)]
-	}
+	it.copyCurrentBytes(it.recordBytes)
 	it.recordCount++
+	it.bytesRead += currentRecordLength
 	// Move to previous record for next iteration.
 	// Stop after processing the oldest record: if the current record is the oldest
 	// (at oldestPos), do not follow its prevRecordLength further — the buffer may be
@@ -339,12 +351,20 @@ func (it *cyclicRecordIterator) Next() bool {
 		it.currentPos = -1 // Mark as finished after this record
 	} else {
 		// Move backwards by prevRecordLength, handling wrap-around
+		it.nextLength = prevRecordLength
 		it.currentPos -= prevRecordLength
 		if it.currentPos < 0 {
 			it.currentPos += len(it.buffer)
 		}
 	}
 	return true
+}
+
+// copyCurrentBytes reads at most one lap of the activity buffer. Next
+// has already checked the starting position and the remaining capacity.
+func (it *cyclicRecordIterator) copyCurrentBytes(dst []byte) {
+	n := copy(dst, it.buffer[it.currentPos:])
+	copy(dst[n:], it.buffer[:len(dst)-n])
 }
 
 // Record returns the bytes of the current record along with its position and length
